@@ -39,3 +39,7 @@ results/**/*.npz
 .idea/
 .vscode/
 *.zip
+
+# Generated data and results
+data/
+results/
