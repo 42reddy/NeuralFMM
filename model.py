@@ -1,30 +1,32 @@
-"""A fast multipole method for Gauss's law in a medium, -div(eps grad phi) = rho, with the medium's effect learned.
+"""A fast multipole method for Stokes flow in a suspension, with the particles' effect learned.
 
-The model is linear in the charges rho and nonlinear in the medium eps.  Networks only ever look at eps; what they
-produce acts on rho through ordinary FMM arithmetic.
+The model maps point forces f to the velocity u (both 2-vectors on the faces of a MAC lattice).  It is linear in f and
+nonlinear in the suspension mu.  Networks only ever look at mu; what they produce acts on f through FMM arithmetic.
 
-    phi = Coulomb * rho / eps_eff            uniform medium, exact, one FFT                    (no learning)
-        + near correction                    pairs in the 3x3 block of 2x2 cells around a site  (learned kernel)
-        + far correction                     everything else, through cells of 2, 4, 8, ... sites
+    u = Oseen f / mu_eff                     particle-free fluid, exact, one FFT; mu_eff learned from phi (Einstein)
+      + near correction                      pairs in the 3x3 block of 2x2 cells around a site  (learned 2x2 kernel)
+      + far correction                       everything else, through cells of 2, 4, 8, ... sites
 
-The far correction is the 2D FMM up to quadrupoles (order p = 2: weights 1, u, u^2 with u = x + iy the position in
-the cell, five real numbers), with two learned changes:
+The far correction is a 2D Stokes FMM in Cartesian multipoles up to second order: per force component, the weights
+1, x, y, x^2, xy, y^2 of the position in the cell (12 numbers per cell: total force, force dipole = stresslet + rotlet
++ the force's spread, and second moments).  M2L is the Taylor expansion of the Stokeslet
+    G(r) = (-log|r| I + r r^T / |r|^2) / (4 pi),
+with two learned changes:
 
-  dressing   P2M and L2P use the weights of u + chi(x) instead of u, plus a learned quadrupole shift.  The charge
-             weight stays 1 (Gauss's law: the medium cannot change a charge seen from far away); the medium only shifts
-             where the charge seems to sit (chi, the homogenisation corrector, learned per level) and how it is spread.
-             The same weights are used for P2M and L2P, so G(x, y) = G(y, x).
-  transfer   M2L = Coulomb transfer / eps_eff + a learned 5x5 matrix that sees the medium around and between the two
+  dressing   P2M and L2P use learned weights: each force seems to sit somewhere else (a shift per force component)
+             and to carry extra higher moments, including cross terms between components (a force on a rigid particle
+             is passed to the fluid as a force plus a stresslet and a rotlet).  The total-force weight stays exactly 1:
+             a force-free particle cannot change the total force seen from far away (momentum is conserved).  The same
+             weights are used for P2M and L2P, so G(x, y) = G(y, x)^T.
+  transfer   M2L = Stokeslet transfer + a learned 12 x 12 matrix that sees the suspension around and between the two
              cells (tree model only; symmetrised so that reciprocity holds).
 
-The baseline already contains the full uniform-medium interaction, so the far correction is
-    (dressed weights) (Coulomb + learned transfer) (dressed moments)  -  (bare weights) Coulomb (bare moments).
-Every learned piece is measured from its value in a uniform medium, so for constant eps all corrections vanish and the
-model is exactly the lattice Coulomb potential / eps.
+Every learned piece is measured from its value in a particle-free fluid, so for constant mu all corrections vanish and
+the model is exactly the lattice Oseen tensor / mu.
 
 Models:
     local     baseline + near correction in a (2 reach + 1)^2 window.  No far field.
-    dressed   baseline + near + far field with dressing only: the transfer stays Coulomb.
+    dressed   baseline + near + far field with dressing only: the transfer stays the Stokeslet.
     tree      dressed + learned transfer.
     FNO       (separate class) a Fourier neural operator on the same baseline: global, but not structured.
 """
@@ -34,6 +36,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.func import jacfwd, vmap
 from torch.utils.checkpoint import checkpoint
 
 
@@ -43,11 +46,20 @@ def lattice_k2(L, like):
     return 4 - 2 * torch.cos(k)[:, None] - 2 * torch.cos(k)[None, :]
 
 
-def coulomb(rho):
-    """Lattice Coulomb potential (eps = 1) by FFT; the k = 0 mode is dropped (neutral box, phi of mean 0)."""
-    k2 = lattice_k2(rho.shape[-1], rho)
-    gain = torch.where(k2 > 0, 1 / k2, torch.zeros_like(k2))
-    return torch.fft.ifft2(torch.fft.fft2(rho) * gain).real
+def velocity(psi):
+    return torch.stack([psi - torch.roll(psi, 1, -1), -(psi - torch.roll(psi, 1, -2))], -3)
+
+
+def curl_t(f):
+    fx, fy = f[..., 0, :, :], f[..., 1, :, :]
+    return (fx - torch.roll(fx, -1, -1)) - (fy - torch.roll(fy, -1, -2))
+
+
+def oseen(f):
+    """Lattice Oseen tensor (mu = 1) applied to f (..., 2, L, L), by FFT on the stream function (as in medium.py)."""
+    k2 = lattice_k2(f.shape[-1], f)
+    gain = torch.where(k2 > 0, 1 / k2**2, torch.zeros_like(k2))
+    return velocity(torch.fft.ifft2(torch.fft.fft2(curl_t(f)) * gain).real)
 
 
 def levels(L):
@@ -99,42 +111,45 @@ def check_coverage(L):
     return bool(np.allclose(total, L * L))
 
 
-# -- multipoles in 2D: complex powers of the position in the cell ------------------------------------------------------
-DEGREE = [0, 1, 1, 2, 2]  # weights 1, Re u, Im u, Re u^2, Im u^2
-REAL, IMAG = {0: 0, 1: 1, 2: 3}, {1: 2, 2: 4}
+# -- Cartesian multipoles and the Stokeslet --------------------------------------------------------------------------
+POWERS = [(0, 0), (1, 0), (0, 1), (2, 0), (1, 1), (0, 2)]  # x^a y^b
+DEGREE = [a + b for a, b in POWERS]
+M = len(POWERS)  # weights per force component; a cell carries 2 M numbers
+FACE = [(0.5, 0.0), (0.0, 0.5)]  # where u_x and u_y sit relative to their site
 
 
-def harmonic(ux, uy, order):
-    """The weights of a point at u = ux + i uy: 1, Re u, Im u (, Re u^2, Im u^2)."""
-    w = [torch.ones_like(ux), ux, uy]
-    if order == 2:
-        w += [ux * ux - uy * uy, 2 * ux * uy]
-    return torch.stack(w, -3)
+def monomials(x, y):
+    """(..., L, L) positions -> (..., M, L, L) weights 1, x, y, x^2, xy, y^2."""
+    return torch.stack([torch.ones_like(x), x, y, x * x, x * y, y * y], -3)
 
 
-def coulomb_transfer(d, order=2):
-    """M2L in a uniform medium (eps = 1), d = target centre - source centre (P, 2) in sites.  Returns (P, n, n).
+def stokeslet(r):
+    """The 2D Stokeslet for mu = 1, r: (2,) -> (2, 2)."""
+    r2 = (r * r).sum()
+    return (-0.5 * torch.log(r2) * torch.eye(2, dtype=r.dtype, device=r.device) + torch.outer(r, r) / r2) / (4 * math.pi)
 
-    G = -Re log(z) / 2 pi with z = d + u - v (u at the target, v at the source, both complex).  Expanding,
-        log(d + u - v) = log d + sum_{k>=1} (-1)^(k+1) (u - v)^k / (k d^k),
-    and the coefficient of u^a v^b (a, b <= order) is c_ab = (-1)^(k+1) C(k, a) (-1)^b / (k d^k), k = a + b.
-    In real weights, Re[c A B] = c_r (A_r B_r - A_i B_i) - c_i (A_r B_i + A_i B_r).  T(-d) = T(d)^T: reciprocity."""
-    n = 1 + 2 * order
-    z = torch.complex(d[:, 0], d[:, 1])
-    T = torch.zeros(len(d), n, n, dtype=d.dtype, device=d.device)
-    for a in range(order + 1):
-        for b in range(order + 1):
-            k = a + b
-            c = torch.log(z) if k == 0 else (-1) ** (k + 1) * math.comb(k, a) * (-1) ** b / (k * z**k)
-            cr, ci = c.real, c.imag
-            T[:, REAL[a], REAL[b]] += cr
-            if b:
-                T[:, REAL[a], IMAG[b]] -= ci
-            if a:
-                T[:, IMAG[a], REAL[b]] -= ci
-            if a and b:
-                T[:, IMAG[a], IMAG[b]] -= cr
-    return -T / (2 * math.pi)
+
+_DERIVATIVES = [stokeslet]
+for _ in range(4):
+    _DERIVATIVES.append(jacfwd(_DERIVATIVES[-1]))
+
+
+def stokes_transfer(d):
+    """M2L in a particle-free fluid, d = target centre - source centre (P, 2) in sites.  Returns (P, 2M, 2M), rows
+    (component a, weight alpha) at the target, columns (component b, weight beta) at the source.
+
+    G(d + u - v) = sum_gamma d^gamma G(d) (u - v)^gamma / gamma!, and (u - v)^gamma / gamma! = sum_{alpha + beta = gamma}
+    u^alpha (-v)^beta / (alpha! beta!), so T[(a, alpha), (b, beta)] = d^(alpha+beta) G_ab(d) (-1)^|beta| / (alpha! beta!).
+    G is even and symmetric, so T(-d) = T(d)^T: reciprocity."""
+    D = [vmap(fn)(d) for fn in _DERIVATIVES]  # D[k]: (P, 2, 2, 2, ..., 2) with k derivative indices
+    T = torch.zeros(len(d), 2, M, 2, M, dtype=d.dtype, device=d.device)
+    for ia, (ax, ay) in enumerate(POWERS):
+        for ib, (bx, by) in enumerate(POWERS):
+            gx, gy = ax + bx, ay + by
+            value = D[gx + gy][(slice(None),) * 3 + (0,) * gx + (1,) * gy]  # (P, 2, 2)
+            factor = (-1) ** (bx + by) / (math.factorial(ax) * math.factorial(ay) * math.factorial(bx) * math.factorial(by))
+            T[:, :, ia, :, ib] = value * factor
+    return T.reshape(len(d), 2 * M, 2 * M)
 
 
 # -- small networks ------------------------------------------------------------------------------------------------
@@ -161,76 +176,94 @@ def rbf(r, top=5.0, n=8):
 
 
 def periodic(conv, x):
-    return conv(F.pad(x, (1, 1, 1, 1), mode="circular"))
+    pad = conv.dilation[0] * (conv.kernel_size[0] // 2)
+    return conv(F.pad(x, (pad, pad, pad, pad), mode="circular"))
 
 
-def normalise(eps):
-    """ln eps minus its mean, and the geometric mean: phi(c eps) = phi(eps) / c is then handled exactly."""
-    log_eps = eps.log()
-    mean = log_eps.mean(dim=(1, 2), keepdim=True)
-    return log_eps - mean, torch.exp(mean)[:, None]
+def normalise(mu):
+    """ln(mu / mu_fluid) and mu_fluid (the smallest mu): u(c mu) = u(mu) / c is then handled exactly."""
+    fluid = mu.amin(dim=(1, 2), keepdim=True)
+    return (mu / fluid).log(), fluid[:, None, None]
+
+
+def describe(g):
+    """What the networks see at each site: how solid (0 fluid .. 1 rigid) and the log viscosity.  (B, 2, L, L)."""
+    return torch.stack([1 - torch.exp(-g), g / 8], 1)
+
+
+def solid_fraction(g):
+    return (1 - torch.exp(-g)).mean(dim=(1, 2))
 
 
 # -- the model -------------------------------------------------------------------------------------------------------
 class FMM(nn.Module):
-    def __init__(self, kind="tree", width=32, hidden=32, rank=4, basis=16, reach=12, context=16, order=2):
+    def __init__(self, kind="tree", width=32, hidden=32, rank=4, basis=16, reach=12, context=16):
         super().__init__()
         assert kind in ("local", "dressed", "tree")
-        self.kind, self.rank, self.order = kind, rank, order
+        self.kind, self.rank = kind, rank
         self.far = kind != "local"
-        self.n = 1 + 2 * order  # multipole weights per cell
-        # how much the lattice (harmonic-mean faces) lowers eps_eff below the geometric mean; 0 for a uniform medium
-        self.lattice_bias = nn.Parameter(torch.tensor(0.0))
-        self.encoder = nn.ModuleList([nn.Conv2d(1, width, 3)] + [nn.Conv2d(width, width, 3) for _ in range(3)])
-        # near correction for j = i + o, symmetric by construction:
-        #     K(i, j) = f(i, o) + f(j, -o)  +  sum_c sign_c a_c(i, o) a_c(j, -o)
+        self.n = 2 * M  # multipole weights per cell
+        # mu_eff = 1 + phi softplus(c0 + c1 phi + c2 phi^2): Einstein (2) at small phi, learned beyond; 1 with no particles
+        self.einstein = nn.Parameter(torch.tensor([math.log(math.e**2 - 1), 0.0, 0.0]))
+        # dilated convolutions: each site sees 31 x 31 sites around it, more than the largest particle
+        dilations = [1, 2, 4, 8]
+        self.encoder = nn.ModuleList([nn.Conv2d(2 if k == 0 else width, width, 3, dilation=d) for k, d in enumerate(dilations)])
+        # near correction for j = i + o, a 2x2 matrix, symmetric by construction (K_ab(i, j) = K_ba(j, i)):
+        #     K_ab(i, j) = f_ab(i, o) + f_ba(j, -o)  +  sum_c sign_c a_ca(i, o) a_cb(j, -o)
         # with f and a written in a learned basis of the offsets:  f(i, o) = sum_m p_m(i) E_m(o), and the same for a.
-        # The number of parameters then hardly grows with the window, so a wide local model costs no extra parameters.
         half = 3 if self.far else reach
         self.offsets = [(ox, oy) for ox in range(-half, half + 1) for oy in range(-half, half + 1)]
         self.register_buffer("opposite", torch.tensor([self.offsets.index((-ox, -oy)) for ox, oy in self.offsets]))
         self.basis = basis
         self.table = nn.Parameter(torch.randn(len(self.offsets), basis) / math.sqrt(basis))
-        self.near = pointwise(width, hidden, (1 + rank) * basis)
+        self.parts = 4 + 2 * rank  # f_ab (4) and a_ca (2 rank)
+        self.near = pointwise(width, hidden, self.parts * basis)
         nn.init.zeros_(self.near[-1].bias)
         with torch.no_grad():
-            self.near[-1].weight[:basis].zero_()  # f starts at zero
-            self.near[-1].weight[basis:].normal_(std=0.02)  # a starts small but not zero (zero is a saddle for a product)
+            self.near[-1].weight[: 4 * basis].zero_()  # f starts at zero
+            self.near[-1].weight[4 * basis:].normal_(std=0.02)  # a starts small but not zero (zero is a saddle for a product)
         self.register_buffer("sign", torch.tensor([(-1.0) ** c for c in range(rank)]))
         if self.far:
             self.coarsen = pointwise(width, width, width)
-            self.corrector = pointwise(2 * width, hidden, self.n - 1, zero=True)  # shift of u, and of u^2 (order 2)
+            # per force component: a shift of its position (2) and extra higher weights for both components (2 x (M - 1))
+            self.corrector = pointwise(2 * width, hidden, 2 * (2 + 2 * (M - 1)), zero=True)
         if kind == "tree":
             self.context = nn.Conv2d(width, context, 3)
             self.transfer = mlp(2 * context + 2 + 8, hidden, self.n * self.n, zero=True)
-        self._lists, self._masks, self._index = {}, {}, {}
+        self._lists, self._masks, self._index, self._transfers = {}, {}, {}, {}
 
-    # -- the medium ------------------------------------------------------------------------------------------------
+    # -- the suspension ----------------------------------------------------------------------------------------------
     def embed(self, g):
-        """Features of the medium at every site.  g = ln eps - mean: (B, L, L).  A uniform medium is g = 0."""
-        x = g[:, None]
+        """Features at every site.  g = ln(mu / mu_fluid): (B, L, L).  A particle-free fluid is g = 0."""
+        x = describe(g)
         for k, conv in enumerate(self.encoder):
             x = periodic(conv, x)
             x = F.silu(x) if k < len(self.encoder) - 1 else x
         return x
 
     def uniform(self, like):
-        """The features of a uniform medium (a 1 x 1 map: they are the same everywhere)."""
-        return self.embed(torch.zeros(1, 1, 1, dtype=like.dtype, device=like.device))
+        """The features of a particle-free fluid (a 1 x 1 map: they are the same everywhere)."""
+        return self.embed(torch.zeros(1, 17, 17, dtype=like.dtype, device=like.device))[..., :1, :1]
+
+    def viscosity(self, g):
+        phi = solid_fraction(g)
+        c = self.einstein
+        return 1 + phi * F.softplus(c[0] + c[1] * phi + c[2] * phi * phi)
 
     # -- the model -----------------------------------------------------------------------------------------------
-    def forward(self, eps, rho):
-        """eps: (B, L, L) positive.  rho: (B, S, L, L), each set neutral.  Returns phi (B, S, L, L) of mean zero."""
-        g, geometric = normalise(eps)
-        roughness = ((g - torch.roll(g, 1, 1)) ** 2 + (g - torch.roll(g, 1, 2)) ** 2).mean(dim=(1, 2)) / 2
-        eps_eff = torch.exp(self.lattice_bias * roughness)[:, None, None, None]
+    def forward(self, mu, f):
+        """mu: (B, L, L) positive.  f: (B, S, 2, L, L).  Returns u (B, S, 2, L, L), mean zero.
+        In a periodic box a net force is balanced by a uniform one (the solver never sees the mean of f), so the mean
+        is taken off f as well as u: G = P K P, symmetric."""
+        g, fluid = normalise(mu)
+        f = f - f.mean(dim=(-2, -1), keepdim=True)
         h, h0 = self.embed(g), self.uniform(g)
-        phi = coulomb(rho) + self.near_correction(h, h0, rho)
+        u = oseen(f) + self.near_correction(h, h0, f)
         if self.far:
-            phi = phi + self.far_correction(h, h0, rho)
-        phi = phi / eps_eff
-        phi = phi - phi.mean(dim=(-2, -1), keepdim=True)
-        return phi / geometric
+            u = u + self.far_correction(h, h0, f)
+        u = u / self.viscosity(g)[:, None, None, None, None]
+        u = u - u.mean(dim=(-2, -1), keepdim=True)
+        return u / fluid
 
     # -- near field ----------------------------------------------------------------------------------------------
     def block_masks(self, L, device):
@@ -253,28 +286,36 @@ class FMM(nn.Module):
                                                     for ox, oy in self.offsets])
         return self._index[(L, device)]
 
-    def near_chunk(self, p, p0, own_basis, other_basis, index, mask, rho):
-        """The near correction from the offsets of one chunk.  p: (B, 1 + rank, basis, N), rho: (B, S, N)."""
-        B, S, N = rho.shape
-        C = len(index)
-        own = torch.einsum("brmn,cm->bcrn", p, own_basis)  # f and a at site i, for offset o
-        other = torch.einsum("brmn,cm->bcrn", p, other_basis)  # f and a at every site, for offset -o ...
-        other = torch.gather(other, 3, index[None, :, None, :].expand(B, C, other.shape[2], N))  # ... read at j = i + o
-        own0 = torch.einsum("rm,cm->cr", p0, own_basis)
-        other0 = torch.einsum("rm,cm->cr", p0, other_basis)
-        K = (own[:, :, 0] + other[:, :, 0] - (own0[:, 0] + other0[:, 0])[None, :, None]
-             + (self.sign[None, None, :, None] * own[:, :, 1:] * other[:, :, 1:]).sum(2)
-             - (self.sign * own0[:, 1:] * other0[:, 1:]).sum(1)[None, :, None]) * mask
-        rho_j = torch.gather(rho[:, :, None].expand(B, S, C, N), 3, index[None, None].expand(B, S, C, N))
-        return (K[:, None] * rho_j).sum(2)
+    def kernel(self, own, other):
+        """2x2 near kernels from the coefficients at i (offset o) and at j (offset -o): (..., parts, N) -> (..., 2, 2, N)."""
+        shape = own.shape[:-2]
+        f_own = own[..., :4, :].reshape(*shape, 2, 2, -1)
+        f_other = other[..., :4, :].reshape(*shape, 2, 2, -1).transpose(-3, -2)
+        a_own = own[..., 4:, :].reshape(*shape, self.rank, 2, 1, -1)
+        a_other = other[..., 4:, :].reshape(*shape, self.rank, 1, 2, -1)
+        sign = self.sign.reshape(self.rank, 1, 1, 1)
+        return f_own + f_other + (sign * a_own * a_other).sum(-4)
 
-    def near_correction(self, h, h0, rho, chunk=64):
-        B, S, L, _ = rho.shape
-        N, R1 = L * L, 1 + self.rank
-        p = self.near(h).reshape(B, R1, self.basis, N)
-        p0 = self.near(h0).reshape(R1, self.basis)
-        index, masks = self.neighbours(L, rho.device), self.block_masks(L, rho.device)
-        flat = rho.reshape(B, S, N)
+    def near_chunk(self, p, p0, own_basis, other_basis, index, mask, f):
+        """The near correction from the offsets of one chunk.  p: (B, parts, basis, N), f: (B, S, 2, N)."""
+        B, S, _, N = f.shape
+        C = len(index)
+        own = torch.einsum("brmn,cm->bcrn", p, own_basis)  # coefficients at site i, for offset o
+        other = torch.einsum("brmn,cm->bcrn", p, other_basis)  # at every site, for offset -o ...
+        other = torch.gather(other, 3, index[None, :, None, :].expand(B, C, self.parts, N))  # ... read at j = i + o
+        own0 = torch.einsum("rm,cm->cr", p0, own_basis)[..., None]
+        other0 = torch.einsum("rm,cm->cr", p0, other_basis)[..., None]
+        K = (self.kernel(own, other) - self.kernel(own0, other0)[None]) * mask[None, :, None, None, :]  # (B, C, 2, 2, N)
+        f_j = f[..., index]  # (B, S, 2, C, N)
+        return torch.einsum("bcazn,bszcn->bsan", K, f_j)
+
+    def near_correction(self, h, h0, f, chunk=32):
+        B, S, _, L, _ = f.shape
+        N = L * L
+        p = self.near(h).reshape(B, self.parts, self.basis, N)
+        p0 = self.near(h0).reshape(self.parts, self.basis)
+        index, masks = self.neighbours(L, f.device), self.block_masks(L, f.device)
+        flat = f.reshape(B, S, 2, N)
         out = torch.zeros_like(flat)
         for start in range(0, len(self.offsets), chunk):
             ks = slice(start, start + chunk)
@@ -283,60 +324,75 @@ class FMM(nn.Module):
                 out = out + checkpoint(self.near_chunk, *args, use_reentrant=False)  # recompute instead of storing
             else:
                 out = out + self.near_chunk(*args)
-        return out.reshape(B, S, L, L)
+        return out.reshape(B, S, 2, L, L)
 
     # -- far field -----------------------------------------------------------------------------------------------
-    def far_correction(self, h, h0, rho):
-        B, S, L, _ = rho.shape
+    def weights(self, shift, extra, s, L, like):
+        """Bare and dressed P2M / L2P weights at level s: (2, 2M, L, L) and (B, 2, 2M, L, L), [component, (c, weight)]."""
+        rel = (torch.arange(L, device=like.device, dtype=like.dtype) % s) - (s - 1) / 2  # position in the cell
+        eye = torch.eye(2, dtype=like.dtype, device=like.device)[:, :, None, None, None]
+        bare, dressed = [], []
+        for b, (ox, oy) in enumerate(FACE):
+            x, y = (rel + ox)[:, None].expand(L, L), (rel + oy)[None, :].expand(L, L)
+            bare.append(monomials(x, y))
+            dressed.append(monomials(x + shift[:, b, 0], y + shift[:, b, 1]))
+        bare = (eye * torch.stack(bare)[:, None]).reshape(2, 2 * M, L, L)  # only (c = b)
+        dressed = eye[None] * torch.stack(dressed, 1)[:, :, None]  # (B, 2, 2, M, L, L)
+        size = torch.tensor([float(s) ** k for k in DEGREE[1:]], dtype=like.dtype, device=like.device)[:, None, None]
+        dressed = dressed + F.pad(extra * size, (0, 0, 0, 0, 1, 0))  # total-force weight stays exactly 1
+        return bare, dressed.reshape(-1, 2, 2 * M, L, L)
+
+    def far_correction(self, h, h0, f):
+        B, S, _, L, _ = f.shape
         n_w = self.n
-        out = torch.zeros_like(rho)
-        rel = torch.arange(L, device=rho.device, dtype=rho.dtype)
+        out = torch.zeros_like(f)
         c, c0 = h, h0
         for s in levels(L):
             n = L // s
             c = F.avg_pool2d(c, 2)
             c, c0 = c + self.coarsen(c), c0 + self.coarsen(c0)
-            # dressing: where each charge seems to sit, and how it is spread, seen from cells of size s
+            # dressing: where each force seems to sit, and what it carries, seen from cells of size s
             up = c.repeat_interleave(s, -2).repeat_interleave(s, -1)
-            shift = self.corrector(torch.cat([h, up], 1)) - self.corrector(torch.cat([h0, c0], 1))  # (B, n_w - 1, L, L)
-            u = (rel % s) - (s - 1) / 2  # position in the cell, in sites
-            ux, uy = u[:, None].expand(L, L), u[None, :].expand(L, L)
-            bare = harmonic(ux, uy, self.order)  # (n_w, L, L)
-            dressed = harmonic(ux + shift[:, 0], uy + shift[:, 1], self.order)  # (B, n_w, L, L)
-            if self.order == 2:
-                dressed = dressed + torch.cat([torch.zeros_like(shift[:, :3]), s * shift[:, 2:]], 1)
+            corr = self.corrector(torch.cat([h, up], 1)) - self.corrector(torch.cat([h0, c0], 1))
+            shift = corr[:, :4].reshape(B, 2, 2, L, L)  # [component, (x, y)], in sites
+            extra = corr[:, 4:].reshape(B, 2, 2, M - 1, L, L)  # [component, component, weight 1..]
+            bare, dressed = self.weights(shift, extra, s, L, f)
             # P2M
-            moments = lambda w: F.avg_pool2d((rho[:, :, None] * w[:, None]).reshape(B, S * n_w, L, L), s).reshape(B, S, n_w, n * n) * s * s
-            Md, Mb = moments(dressed), moments(bare[None].expand(B, -1, -1, -1))
+            def moments(W):  # W: (B or 1, 2, 2M, L, L)
+                m = torch.einsum("bszij,bzkij->bskij", f, W.expand(B, -1, -1, -1, -1))
+                return F.avg_pool2d(m.reshape(B, S * n_w, L, L), s).reshape(B, S, n_w, n * n) * s * s
+            Md, Mb = moments(dressed), moments(bare[None])
             # M2L
-            if (n, rho.device) not in self._lists:
+            key = (n, s, f.device, f.dtype)
+            if key not in self._transfers:
                 pairs, weight = interaction_list(n)
-                self._lists[(n, rho.device)] = (torch.as_tensor(pairs, device=rho.device), torch.as_tensor(weight, device=rho.device))
-            pairs, weight = self._lists[(n, rho.device)]
-            t, src, dx, dy = pairs.unbind(1)
-            d = -torch.stack([dx, dy], 1).to(rho.dtype) * s  # target centre - source centre
-            T0 = coulomb_transfer(d, self.order)  # (P, n_w, n_w)
+                pairs = torch.as_tensor(pairs, device=f.device)
+                d = -pairs[:, 2:].to(torch.float64) * s  # target centre - source centre
+                T0 = stokes_transfer(d).to(f.dtype)
+                self._transfers[key] = (pairs, torch.as_tensor(weight, device=f.device, dtype=f.dtype), d.to(f.dtype), T0)
+            pairs, weight, d, T0 = self._transfers[key]
+            t, src = pairs[:, 0], pairs[:, 1]
             Td = T0[None].expand(B, -1, -1, -1)
             if self.kind == "tree":
                 Td = Td + self.learned_transfer(c, c0, t, src, d, s)
-            w = weight.to(rho.dtype)[None, :, None, None]
-            gather = lambda T, M: torch.zeros_like(M).index_add(3, t, torch.einsum("bpij,bsjp->bsip", T * w, M[..., src]))
+            w = weight[None, :, None, None]
+            gather = lambda T, Mo: torch.zeros_like(Mo).index_add(3, t, torch.einsum("bpij,bsjp->bsip", T * w, Mo[..., src]))
             Ld, Lb = gather(Td, Md), gather(T0[None].expand(B, -1, -1, -1), Mb)
             # L2P
             expand = lambda Lc: Lc.reshape(B, S, n_w, n, n).repeat_interleave(s, -2).repeat_interleave(s, -1)
-            out = out + (dressed[:, None] * expand(Ld)).sum(2) - (bare[None, None] * expand(Lb)).sum(2)
+            out = out + torch.einsum("bakij,bskij->bsaij", dressed, expand(Ld)) - torch.einsum("akij,bskij->bsaij", bare, expand(Lb))
         return out
 
     def learned_transfer(self, c, c0, t, src, d, s):
-        """A correction to M2L from the medium around both cells; the context convolution lets each cell see its
-        neighbours at this level, which covers the medium between the two cells.  T(a, b) = T(b, a)^T."""
+        """A correction to M2L from the suspension around both cells; the context convolution lets each cell see its
+        neighbours at this level, which covers what lies between the two cells.  T(a, b) = T(b, a)^T."""
         k = periodic(self.context, c).flatten(2).transpose(1, 2)  # (B, cells, context)
-        k0 = periodic(self.context, c0).flatten(2).transpose(1, 2)[:, 0]  # (1, context)
+        k0 = periodic(self.context, c0.expand(-1, -1, 3, 3))[..., :1, :1].flatten(2).transpose(1, 2)[:, 0]  # (1, context)
         r = d.norm(dim=1)
         unit = d / r[:, None]
         cells = rbf(r / s)  # distance in cells (2 to 4.3), the same at every level
-        degree = torch.tensor(DEGREE[: self.n], dtype=r.dtype, device=r.device)
-        scale = r[:, None, None] ** -(degree[:, None] + degree[None, :]) / (2 * math.pi)  # sizes of the Coulomb terms
+        degree = torch.tensor(DEGREE * 2, dtype=r.dtype, device=r.device)
+        scale = r[:, None, None] ** -(degree[:, None] + degree[None, :]) / (4 * math.pi)  # sizes of the Stokeslet terms
         P, n_w = len(r), self.n
 
         def net(ka, kb, direction):
@@ -370,29 +426,30 @@ class SpectralConv(nn.Module):
 
 
 class FNO(nn.Module):
-    """Fourier neural operator (Li et al. 2021) on the same footing as the other models: it sees ln eps, the charges
-    and the uniform-medium Coulomb potential, and adds a correction to that potential.  Global reach, but nonlinear in
-    rho, not symmetric, and its Fourier modes are tied to the size of the box."""
+    """Fourier neural operator (Li et al. 2021) on the same footing as the other models: it sees the suspension, the
+    forces and the Oseen velocity / Einstein viscosity, and adds a correction to that velocity.  Global reach, but
+    nonlinear in f, not symmetric, and its Fourier modes are tied to the size of the box."""
 
     def __init__(self, width=32, modes=12, layers=4):
         super().__init__()
-        self.lift = nn.Conv2d(3, width, 1)
+        self.lift = nn.Conv2d(6, width, 1)
         self.spectral = nn.ModuleList([SpectralConv(width, modes) for _ in range(layers)])
         self.mix = nn.ModuleList([nn.Conv2d(width, width, 1) for _ in range(layers)])
-        self.project = pointwise(width, 2 * width, 1, zero=True)
+        self.project = pointwise(width, 2 * width, 2, zero=True)
 
-    def forward(self, eps, rho):
-        g, geometric = normalise(eps)
-        B, S, L, _ = rho.shape
-        phi0 = coulomb(rho)
-        x = torch.stack([g[:, None].expand(B, S, L, L), rho, phi0], 2).reshape(B * S, 3, L, L)
+    def forward(self, mu, f):
+        g, fluid = normalise(mu)
+        B, S, _, L, _ = f.shape
+        f = f - f.mean(dim=(-2, -1), keepdim=True)
+        u0 = oseen(f) / (1 + 2 * solid_fraction(g))[:, None, None, None, None]
+        x = torch.cat([describe(g)[:, None].expand(B, S, 2, L, L), f, u0], 2).reshape(B * S, 6, L, L)
         x = self.lift(x)
         for k, (spectral, mix) in enumerate(zip(self.spectral, self.mix)):
             x = spectral(x) + mix(x)
             x = F.gelu(x) if k < len(self.spectral) - 1 else x
-        phi = phi0 + self.project(x).reshape(B, S, L, L)
-        phi = phi - phi.mean(dim=(-2, -1), keepdim=True)
-        return phi / geometric
+        u = u0 + self.project(x).reshape(B, S, 2, L, L)
+        u = u - u.mean(dim=(-2, -1), keepdim=True)
+        return u / fluid
 
 
 # -- quick self-test (small, runs on a laptop) -----------------------------------------------------------------------
@@ -402,38 +459,42 @@ if __name__ == "__main__":
         assert check_coverage(L), L
     print("coverage: every pair of sites counted once for L = 16 ... 512")
 
-    # the Coulomb transfer against the exact potential, for points inside two cells 2 to 3 cells apart
-    for order in (1, 2):
-        worst = 0.0
-        for s in (2, 8, 32):
-            d = torch.tensor([[2.0 * s, 1.0 * s], [-3.0 * s, 0.0], [0.0, 2.0 * s], [2.0 * s, -2.0 * s]], dtype=torch.float64)
-            u, v = (torch.rand(2, 4, 2, dtype=torch.float64) - 0.5) * s
-            T = coulomb_transfer(d, order)
-            weights = lambda a: harmonic(a[:, 0, None, None], a[:, 1, None, None], order)[:, :, 0, 0]  # (P, n)
-            w, m = weights(u), weights(v)
-            approx = torch.einsum("pi,pij,pj->p", w, T, m)
-            exact = -torch.log((d + u - v).norm(dim=1)) / (2 * math.pi)
-            worst = max(worst, float((approx - exact).abs().max() / exact.abs().max()))
-        sym = float((coulomb_transfer(d, order) - coulomb_transfer(-d, order).transpose(1, 2)).abs().max())
-        print(f"Coulomb transfer, order {order}: worst relative error {worst:.1e}, T(d) - T(-d)^T = {sym:.1e}")
+    # the Stokeslet transfer against the exact Stokeslet, for points inside two cells 2 to 3 cells apart
+    worst = 0.0
+    for s in (2, 8, 32):
+        d = torch.tensor([[2.0 * s, 1.0 * s], [-3.0 * s, 0.0], [0.0, 2.0 * s], [2.0 * s, -2.0 * s]], dtype=torch.float64)
+        u, v = (torch.rand(2, 4, 2, dtype=torch.float64) - 0.5) * s
+        T = stokes_transfer(d).reshape(4, 2, M, 2, M)
+        w = lambda a: monomials(a[:, 0, None, None], a[:, 1, None, None])[:, :, 0, 0]  # (P, M)
+        approx = torch.einsum("pi,paibj,pj->pab", w(u), T, w(v))
+        exact = vmap(stokeslet)(d + u - v)
+        worst = max(worst, float((approx - exact).abs().max() / exact.abs().max()))
+    sym = float((stokes_transfer(d) - stokes_transfer(-d).transpose(1, 2)).abs().max())
+    print(f"Stokeslet transfer: worst relative error {worst:.1e}, T(d) - T(-d)^T = {sym:.1e}")
+
+    # the lattice Oseen tensor against the Stokeslet, far from the force (checks the units of the far field)
+    L = 1024
+    f = torch.zeros(1, 2, L, L, dtype=torch.float64)
+    f[0, 0, 0, 0] = 1.0
+    u = oseen(f)[0]
+    # u_x at distance 16 and 32 along the force and across it: both differences are -log 2 / (4 pi) in the continuum
+    along, across = float(u[0, 32, 0] - u[0, 16, 0]), float(u[0, 0, 32] - u[0, 0, 16])
+    print(f"lattice Oseen vs Stokeslet: u_x(32) - u_x(16) along {along:.5f}, across {across:.5f}, "
+          f"continuum {-math.log(2) / (4 * math.pi):.5f}")
 
     L = 64
-    eps = torch.exp(1.5 * torch.randn(2, L, L, dtype=torch.float64))
-    rho = torch.zeros(2, 3, L * L, dtype=torch.float64)
-    for b in range(2):
-        for s in range(3):
-            where = torch.randperm(L * L)[:16]
-            rho[b, s, where[:8]], rho[b, s, where[8:]] = 1.0, -1.0
-    rho = rho.reshape(2, 3, L, L)
+    mu = torch.where(torch.rand(2, L, L) < 0.3, 1000.0, 1.0).double()
+    f = torch.randn(2, 3, 2, L, L, dtype=torch.float64)
     for name, net in [("local", FMM("local")), ("dressed", FMM("dressed")), ("tree", FMM("tree")), ("FNO", FNO(16, 8))]:
         net = net.double()
         with torch.no_grad():  # switch on every learned piece, so the checks are not trivially passed
             for p in net.parameters():
                 p.add_(0.05 * torch.randn_like(p))
-            phi = net(eps, rho)
-            symmetric = float(((rho[:, 0] * phi[:, 1]).sum() - (rho[:, 1] * phi[:, 0]).sum()).abs() / (rho[:, 0] * phi[:, 1]).sum().abs())
-            linear = float((net(eps, 2 * rho[:, :1] - 3 * rho[:, 1:2]) - (2 * phi[:, :1] - 3 * phi[:, 1:2])).abs().max() / phi.abs().max())
+            u = net(mu, f)
+            symmetric = float(((f[:, 0] * u[:, 1]).sum() - (f[:, 1] * u[:, 0]).sum()).abs() / (f[:, 0] * u[:, 1]).sum().abs())
+            linear = float((net(mu, 2 * f[:, :1] - 3 * f[:, 1:2]) - (2 * u[:, :1] - 3 * u[:, 1:2])).abs().max() / u.abs().max())
             flat = torch.full((1, L, L), 2.5, dtype=torch.float64)
-            classical = float((net(flat, rho[:1]) - coulomb(rho[:1]) / 2.5).abs().max() / (coulomb(rho[:1]) / 2.5).abs().max())
+            exact = oseen(f[:1]) / 2.5
+            classical = float((net(flat, f[:1]) - exact).abs().max() / exact.abs().max())
         params = sum(p.numel() for p in net.parameters())
-        print(f"{name:8s} {params:8d} parameters   asymmetry {symmetric:.1e}   nonlinearity {linear:.1e}   uniform medium vs Coulomb/eps {classical:.1e}")
+        print(f"{name:8s} {params:8d} parameters   asymmetry {symmetric:.1e}   nonlinearity {linear:.1e}   fluid vs Oseen/mu {classical:.1e}")
