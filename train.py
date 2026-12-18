@@ -1,10 +1,13 @@
-"""Train one of the three models on the 128 x 128 media.
+"""Train one model on the 128 x 128 media.
 
-    python train.py local   [epochs] [width]     uniform medium + learned near field in a wide window, no far field
-    python train.py dressed [epochs] [width]     + far field where only the dressing is learned (Coulomb transfer)
-    python train.py tree    [epochs] [width]     + learned transfer between cells
+    python train.py local     [epochs] [width]     uniform medium + learned near field, window 25 x 25 (reach 12), no far field
+    python train.py local5    [epochs] [width]     the same with reach 5 (any reach: local<reach>)
+    python train.py dressed   [epochs] [width]     near field + far field where only the dressing is learned (Coulomb transfer)
+    python train.py tree      [epochs] [width]     + learned transfer between cells
+    python train.py fno       [epochs] [width]     Fourier neural operator with about the same number of parameters
+    python train.py fno_large [epochs] [width]     Fourier neural operator of the usual size (width 32, 12 modes, ~2.4M parameters)
 
-local and dressed get a wider hidden layer so that all three have about the same number of parameters as tree.
+Every model but fno_large is matched to the parameter count of tree (by widening its hidden layers).
 Checkpoints and logs go to results/.
 """
 import json
@@ -20,7 +23,7 @@ import model
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 OUT = Path("results")
-KINDS = ["local", "dressed", "tree"]
+KINDS = ["local", "dressed", "tree", "fno", "fno_large"]
 
 
 def count(net):
@@ -28,12 +31,21 @@ def count(net):
 
 
 def build(kind, width=32):
-    """tree as it is; local and dressed with the hidden layer widened until the parameter counts agree."""
+    """tree as it is; the others widened until their parameter count reaches tree's (fno_large: the usual size)."""
+    if kind == "fno_large":
+        return model.FNO(width=32, modes=12)
     target = count(model.FMM("tree", width=width, hidden=width))
+    if kind == "fno":
+        size = 4
+        while count(model.FNO(width=size + 1, modes=6)) <= target:
+            size += 1
+        return model.FNO(width=size, modes=6)
+    reach = int(kind[5:]) if kind.startswith("local") and kind[5:] else 12
+    make = lambda hidden: model.FMM(kind[:5] if kind.startswith("local") else kind, width=width, hidden=hidden, reach=reach)
     hidden = width
-    while kind != "tree" and count(model.FMM(kind, width=width, hidden=hidden + 1)) <= target:
+    while kind != "tree" and count(make(hidden + 1)) <= target:
         hidden += 1
-    return model.FMM(kind, width=width, hidden=hidden)
+    return make(hidden)
 
 
 def load(name):
@@ -110,7 +122,7 @@ def train(kind, epochs=30, width=32, per_step=4):
         mean = float(np.mean(list(per_group.values())))
         tqdm.write(f"epoch {epoch:2d}  val error {100 * mean:5.2f}%   " + "  ".join(f"{g}: {100 * e:.1f}%" for g, e in per_group.items())
                    + f"   ({time.time() - start:.0f} s)")
-        log.append(dict(epoch=epoch, mean=mean, by_group=per_group, lattice_bias=float(net.lattice_bias)))
+        log.append(dict(epoch=epoch, mean=mean, by_group=per_group))
         if mean < best:
             best = mean
             torch.save(net.state_dict(), OUT / f"{name}.pt")

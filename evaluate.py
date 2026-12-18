@@ -2,13 +2,14 @@
 
     python evaluate.py [width]
 
-Needs results/{local,dressed,tree}_w<width>.pt from train.py and the test sets in data/.
+Uses every model with a checkpoint results/<kind>_w<width>.pt from train.py (local, local5, dressed, tree, fno,
+fno_large, ...) and the test sets in data/.
 The reference "uniform" is Coulomb / geometric mean of eps: Matheron's formula, what you would use with no learning.
 Writes figures to results/figures/ and numbers to results/test_metrics.json.
 
 The questions, in order:
-  1. Does a far field help at all?                         dressed and tree against local, paired per medium
-  2. Does the transfer need to see the medium?            tree against dressed; expected to matter only at large beta
+  1. Does a far field help at all?                         tree against the local models and the FNOs, paired per medium
+  2. Does the transfer need to see the medium?            tree against dressed; expected to matter more at large beta
   3. Does it carry over to larger systems?                 the same at 256 and 512, trained at 128 only
   4. Where is the error?                                   error against distance from a single charge
   5. Is it a proper Green's function?                      symmetry, linearity, uniform limit
@@ -31,20 +32,29 @@ import train
 
 OUT = train.OUT
 FIG = OUT / "figures"
-NAMES = ["uniform", "local", "dressed", "tree"]
-COLOURS = {"uniform": "#6b6b6b", "local": "#2a6fb0", "dressed": "#5aa469", "tree": "#d9822b"}
+ORDER = ["local5", "local", "fno", "fno_large", "dressed", "tree"]  # the order in tables; others are appended
+COLOURS = {"uniform": "#6b6b6b", "local5": "#8fb5d9", "local": "#2a6fb0", "fno": "#c9a0dc", "fno_large": "#7b3f9e",
+           "dressed": "#5aa469", "tree": "#d9822b"}
 TESTS = [("test128", "128 x 128 (as trained)"), ("test256", "256 x 256 (4x the sites)"), ("test512", "512 x 512 (16x the sites)")]
 TESTS = [t for t in TESTS if (train.Path("data") / f"{t[0]}.npz").exists()]  # use whichever test sets were generated
 SIZES = [int(t[0][4:]) for t in TESTS]
 CHARGE_SETS = slice(0, 4)
-PAIRS = [("dressed", "local"), ("tree", "local"), ("tree", "dressed")]  # (better?, than)
+
+
+def trained(width):
+    found = [p.name[: -len(f"_w{width}.pt")] for p in OUT.glob(f"*_w{width}.pt")]
+    return sorted(found, key=lambda n: ORDER.index(n) if n in ORDER else len(ORDER))
+
+
+NAMES = ["uniform"] + trained(int(sys.argv[1]) if len(sys.argv) > 1 else 32)
+PAIRS = [("tree", n) for n in NAMES[1:] if n != "tree"] + [("dressed", n) for n in ("local",) if "dressed" in NAMES and n in NAMES]
 
 
 def models(width):
     nets = {}
     for name in NAMES:
         if name == "uniform":
-            net = model.FMM("local", width=width)
+            net = model.FMM("local", width=width, reach=1)
             torch.nn.init.zeros_(net.near[-1].weight)  # every correction zero: Coulomb / geometric mean
             torch.nn.init.zeros_(net.near[-1].bias)
         else:
@@ -164,13 +174,14 @@ def main(width=32):
     for i, s in enumerate(sigmas):
         for ax, (test, label) in zip(axes[i], TESTS):
             for n in NAMES:
-                ax.plot(betas, [100 * results[f"{test}_s{s:g}_b{b:g}"][n][0] for b in betas], "-o", color=COLOURS[n], label=n)
+                ax.plot(betas, [100 * results[f"{test}_s{s:g}_b{b:g}"][n][0] for b in betas], "-o", color=COLOURS.get(n), label=n)
             ax.set_yscale("log"); ax.set_xlabel("beta (large = more structure at large scales)"); ax.set_title(f"{label}, sigma = {s:g}")
         axes[i, 0].set_ylabel("relative error of phi (%)")
     axes[0, 0].legend()
     fig.tight_layout(); fig.savefig(FIG / "1_error_against_beta.png", dpi=160); plt.close(fig)
 
-    fig, axes = plt.subplots(1, len(PAIRS), figsize=(5 * len(PAIRS), 4), sharey=True)  # 2: what each step buys
+    fig, axes = plt.subplots(1, max(len(PAIRS), 1), figsize=(5 * max(len(PAIRS), 1), 4), sharey=True, squeeze=False)  # 2
+    axes = axes[0]
     for ax, (a, c) in zip(axes, PAIRS):
         for (test, label), style in zip(TESTS, ["-o", "-s", "-^"]):
             for s, colour in zip(sigmas, ["#2a6fb0", "#d9822b"]):
@@ -187,7 +198,7 @@ def main(width=32):
     for i, s in enumerate(sigmas):
         for ax, b in zip(axes[i], betas):
             for n in NAMES:
-                ax.plot(centres, profile[s, b, n], "-o", ms=3, color=COLOURS[n], label=n)
+                ax.plot(centres, profile[s, b, n], "-o", ms=3, color=COLOURS.get(n), label=n)
             ax.set_xscale("log"); ax.set_yscale("log"); ax.set_title(f"sigma = {s:g}, beta = {b:g}")
         axes[i, 0].set_ylabel("squared error in the ring / |phi|^2")
     for ax in axes[-1]:
@@ -212,7 +223,7 @@ def main(width=32):
     fig, ax = plt.subplots(figsize=(6, 4.2))  # 5: training curves
     for n in NAMES[1:]:
         log = json.loads((OUT / f"{n}_w{width}_log.json").read_text())
-        ax.plot([r["epoch"] for r in log], [100 * r["mean"] for r in log], color=COLOURS[n], label=n)
+        ax.plot([r["epoch"] for r in log], [100 * r["mean"] for r in log], color=COLOURS.get(n), label=n)
     ax.set_xlabel("epoch"); ax.set_ylabel("validation error (%), mean over settings"); ax.set_yscale("log"); ax.legend()
     fig.tight_layout(); fig.savefig(FIG / "5_training.png", dpi=160); plt.close(fig)
 
