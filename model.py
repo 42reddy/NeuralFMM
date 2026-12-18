@@ -81,9 +81,12 @@ class ReactionField(nn.Module):
         self.message = nn.ModuleList([mlp(width + 16, width, width) for _ in range(2)])
         self.radius_head = nn.Linear(width, 1)
         self.near_head = mlp(2 * width + 16, width, 1)
-        self.summary = nn.ModuleList([mlp(width, width, width) for _ in range(LEVELS)])
-        self.far_head = nn.ModuleList([mlp(2 * width + 17, width, 2) for _ in range(LEVELS)])
-        for last in [self.radius_head, self.near_head[-1], *[m[-1] for m in self.far_head]]:
+        lasts = [self.radius_head, self.near_head[-1]]
+        if far:
+            self.summary = nn.ModuleList([mlp(width, width, width) for _ in range(LEVELS)])
+            self.far_head = nn.ModuleList([mlp(2 * width + 17, width, 2) for _ in range(LEVELS)])
+            lasts += [m[-1] for m in self.far_head]
+        for last in lasts:
             nn.init.zeros_(last.weight)  # start exactly at plain Generalized Born
             nn.init.zeros_(last.bias)
 

@@ -1,8 +1,8 @@
 """Train and test the reaction-field models.
 
     python train.py cache                   turn data/samples into tensors (once)
-    python train.py train local|tree [epochs]
-    python train.py test local|tree         error on the held-out molecules
+    python train.py train local|tree [epochs] [molecules per step] [width]
+    python train.py test local|tree [width]        error on the held-out molecules
 
 local = Generalized Born + near correction.   tree = the same + far field from the octree.
 """
@@ -33,8 +33,10 @@ def load_one(path):
 
 
 def cache():
-    with Pool(6) as pool:
-        data = pool.map(load_one, sorted(Path("data/samples").glob("*.npz")), chunksize=8)
+    files = sorted(Path("data/samples").glob("*.npz"))
+    assert files, "no .npz files in data/samples: check the folder (on Kaggle, the link to the dataset)"
+    with Pool(4) as pool:
+        data = pool.map(load_one, files, chunksize=8)
     torch.save(data, "data/tensors.pt")
     print(len(data), "molecules")
 
@@ -78,12 +80,13 @@ def summary(rows):
             for k in ("real", "random", "energy_real")}
 
 
-def train(kind, epochs=30, per_step=8):
+def train(kind, epochs=30, per_step=8, width=32):
     torch.manual_seed(0)
     data = torch.load("data/tensors.pt", weights_only=False)
     split = lambda s: [m for m in data if m["split"] == s]
     train_set, val_set = split("train"), split("val")
-    net = model.ReactionField(far=(kind == "tree")).to(DEVICE)
+    assert len(train_set) >= per_step and epochs > 0, f"{len(data)} molecules, {len(train_set)} for training, {epochs} epochs"
+    net = model.ReactionField(far=(kind == "tree"), width=width).to(DEVICE)
     optimiser = torch.optim.Adam(net.parameters(), lr=1e-3)
     steps = epochs * (len(train_set) // per_step)
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimiser, max_lr=2e-3, total_steps=steps + 10, pct_start=0.1)
@@ -112,19 +115,19 @@ def train(kind, epochs=30, per_step=8):
               f"energy {100 * val['energy_real']:.2f}%  ({time.time() - start:.0f} s)")
         if val["random"] < best:
             best = val["random"]
-            torch.save(net.state_dict(), OUT / f"{kind}.pt")
-        (OUT / f"{kind}_log.json").write_text(json.dumps(log, indent=1))
+            torch.save(net.state_dict(), OUT / f"{kind}_w{width}.pt")
+        (OUT / f"{kind}_w{width}_log.json").write_text(json.dumps(log, indent=1))
 
 
-def test(kind):
+def test(kind, width=32):
     data = torch.load("data/tensors.pt", weights_only=False)
-    net = model.ReactionField(far=(kind == "tree")).to(DEVICE)
+    net = model.ReactionField(far=(kind == "tree"), width=width).to(DEVICE)
     test_set = [m for m in data if m["split"] == "test"]
     start = summary(evaluate(net, test_set))  # untrained = plain Generalized Born with OBC radii
-    net.load_state_dict(torch.load(OUT / f"{kind}.pt", map_location=DEVICE))
+    net.load_state_dict(torch.load(OUT / f"{kind}_w{width}.pt", map_location=DEVICE), strict=False)
     rows = evaluate(net, test_set)
-    result = dict(kind=kind, molecules=len(rows), generalized_born=start, trained=summary(rows), per_molecule=rows)
-    (OUT / f"{kind}_test.json").write_text(json.dumps(result, indent=1))
+    result = dict(kind=kind, width=width, molecules=len(rows), generalized_born=start, trained=summary(rows), per_molecule=rows)
+    (OUT / f"{kind}_w{width}_test.json").write_text(json.dumps(result, indent=1))
     print(kind, "Generalized Born", start)
     print(kind, "trained         ", result["trained"])
 
@@ -136,4 +139,4 @@ if __name__ == "__main__":
     elif command == "train":
         train(sys.argv[2], *map(int, sys.argv[3:]))
     else:
-        test(sys.argv[2])
+        test(sys.argv[2], *map(int, sys.argv[3:]))
