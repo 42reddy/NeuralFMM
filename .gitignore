@@ -24,6 +24,13 @@ htmlcov/
 # Data
 data/*
 !data/README.md
+!data/ids.json
+!data/settings.json
+
+# Large results and papers
+*.pt
+results/**/*.npz
+*.pdf
 
 # OS files
 .DS_Store
@@ -31,3 +38,4 @@ data/*
 # Editors / IDE
 .idea/
 .vscode/
+*.zip

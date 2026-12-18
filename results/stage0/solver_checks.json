@@ -1,0 +1,122 @@
+{
+  "born": [
+    {
+      "radius": 1.5,
+      "h": 1.0,
+      "mean_error": 0.07075899336550112,
+      "max_abs_error": 0.07716263550897251
+    },
+    {
+      "radius": 1.5,
+      "h": 0.5,
+      "mean_error": 0.013608063948407578,
+      "max_abs_error": 0.014184431503659667
+    },
+    {
+      "radius": 1.5,
+      "h": 0.25,
+      "mean_error": 0.002952935580479682,
+      "max_abs_error": 0.0029840360282145095
+    },
+    {
+      "radius": 3.0,
+      "h": 1.0,
+      "mean_error": 0.013541631315138053,
+      "max_abs_error": 0.014117584473406719
+    },
+    {
+      "radius": 3.0,
+      "h": 0.5,
+      "mean_error": 0.0029323081330694944,
+      "max_abs_error": 0.0029634264169566826
+    },
+    {
+      "radius": 3.0,
+      "h": 0.25,
+      "mean_error": 0.0007028782057488248,
+      "max_abs_error": 0.0007109697196470144
+    },
+    {
+      "radius": 10.0,
+      "h": 1.0,
+      "mean_error": 0.0010087608876365173,
+      "max_abs_error": 0.0010221035776052378
+    },
+    {
+      "radius": 10.0,
+      "h": 0.5,
+      "mean_error": 0.0002475610208926282,
+      "max_abs_error": 0.00024933876262367427
+    }
+  ],
+  "kirkwood": [
+    {
+      "h": 1.0,
+      "pad": 8.0,
+      "nodes": 35.0,
+      "cg_steps": 33.0,
+      "seconds_per_solve": 0.17448478937149048,
+      "energy_error": 0.021657311162961747,
+      "self_terms_error": 0.011781104465635406,
+      "pair_terms_error": 0.001981780431888886,
+      "asymmetry": 3.270441309963359e-05
+    },
+    {
+      "h": 0.5,
+      "pad": 8.0,
+      "nodes": 71.0,
+      "cg_steps": 51.5,
+      "seconds_per_solve": 1.1663126945495605,
+      "energy_error": 0.0024984607232205612,
+      "self_terms_error": 0.0018291449352678445,
+      "pair_terms_error": 0.001094044918623716,
+      "asymmetry": 2.3350054212931363e-05
+    },
+    {
+      "h": 0.25,
+      "pad": 8.0,
+      "nodes": 143.0,
+      "cg_steps": 85.5,
+      "seconds_per_solve": 10.516954243183136,
+      "energy_error": 0.0011366911867298681,
+      "self_terms_error": 0.0007908798128801297,
+      "pair_terms_error": 0.0006026295768362672,
+      "asymmetry": 1.7479063807699162e-05
+    }
+  ],
+  "padding": [
+    {
+      "h": 0.5,
+      "pad": 4.0,
+      "nodes": 59,
+      "cg_steps": 44,
+      "seconds_per_solve": 0.6297224760055542,
+      "energy_error": 0.006875502634217545,
+      "self_terms_error": 0.003070385365092848,
+      "pair_terms_error": 0.0008586172594255425,
+      "asymmetry": 3.8912703096841e-05
+    },
+    {
+      "h": 0.5,
+      "pad": 8.0,
+      "nodes": 71,
+      "cg_steps": 45,
+      "seconds_per_solve": 1.0499091148376465,
+      "energy_error": 0.006122400024417551,
+      "self_terms_error": 0.002622833777500521,
+      "pair_terms_error": 0.0005527255420271084,
+      "asymmetry": 1.6464008925117823e-05
+    },
+    {
+      "h": 0.5,
+      "pad": 16.0,
+      "nodes": 107,
+      "cg_steps": 48,
+      "seconds_per_solve": 2.9355205297470093,
+      "energy_error": 0.005467373360780181,
+      "self_terms_error": 0.0022695803738282875,
+      "pair_terms_error": 0.00036990005953623444,
+      "asymmetry": 2.546398212533363e-06
+    }
+  ]
+}

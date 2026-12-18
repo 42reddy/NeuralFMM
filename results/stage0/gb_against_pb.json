@@ -1,0 +1,102 @@
+[
+  {
+    "molecule": "1CRN",
+    "spacing": 0.5,
+    "atoms": 642,
+    "pb_energy": -336.81835660116025,
+    "asymmetry": 9.672864599620221e-05,
+    "radius_error": 0.10575417633014306,
+    "standard_gb": {
+      "energy": -312.68810895193207,
+      "energy_error": -0.07164172372529487,
+      "atom_potential_error": 0.20953958979997114,
+      "pair_error": 0.06457348242307309
+    },
+    "perfect_gb": {
+      "energy": -323.2983093331457,
+      "energy_error": -0.04014047038423196,
+      "atom_potential_error": 0.08430792610425403,
+      "pair_error": 0.03505156436394403
+    }
+  },
+  {
+    "molecule": "1ENH",
+    "spacing": 0.5,
+    "atoms": 1046,
+    "pb_energy": -1852.4683331435892,
+    "asymmetry": 0.00011408900725798069,
+    "radius_error": 0.1402342947819647,
+    "standard_gb": {
+      "energy": -1845.1183179501495,
+      "energy_error": -0.003967687361741246,
+      "atom_potential_error": 0.05239858626312131,
+      "pair_error": 0.08006580650508892
+    },
+    "perfect_gb": {
+      "energy": -1845.4232515461763,
+      "energy_error": -0.0038030780183203605,
+      "atom_potential_error": 0.028307772650983398,
+      "pair_error": 0.029978623078725383
+    }
+  },
+  {
+    "molecule": "1L2Y",
+    "spacing": 0.5,
+    "atoms": 304,
+    "pb_energy": -305.3179429240037,
+    "asymmetry": 8.960464367564613e-05,
+    "radius_error": 0.07197756676713762,
+    "standard_gb": {
+      "energy": -303.959679165886,
+      "energy_error": -0.004448686327144014,
+      "atom_potential_error": 0.06426772986129059,
+      "pair_error": 0.05550316641665524
+    },
+    "perfect_gb": {
+      "energy": -301.36929187879025,
+      "energy_error": -0.012932915135604461,
+      "atom_potential_error": 0.03076261676545509,
+      "pair_error": 0.026360351706223865
+    }
+  },
+  {
+    "molecule": "1UAO",
+    "spacing": 0.5,
+    "atoms": 138,
+    "pb_energy": -356.3866318895723,
+    "asymmetry": 4.795264770551427e-05,
+    "radius_error": 0.060806952924679414,
+    "standard_gb": {
+      "energy": -353.14633089496414,
+      "energy_error": -0.009092094665358208,
+      "atom_potential_error": 0.026751955690322946,
+      "pair_error": 0.047598999604203523
+    },
+    "perfect_gb": {
+      "energy": -354.83831543748477,
+      "energy_error": -0.004344485212249172,
+      "atom_potential_error": 0.020541345151093637,
+      "pair_error": 0.029822254011784184
+    }
+  },
+  {
+    "molecule": "1VII",
+    "spacing": 0.5,
+    "atoms": 596,
+    "pb_energy": -878.6743683005232,
+    "asymmetry": 9.757768269161203e-05,
+    "radius_error": 0.11310910036445015,
+    "standard_gb": {
+      "energy": -845.7467652542614,
+      "energy_error": -0.03747418182909812,
+      "atom_potential_error": 0.05061468169759859,
+      "pair_error": 0.050069300833982894
+    },
+    "perfect_gb": {
+      "energy": -881.2018133834839,
+      "energy_error": 0.002876429737957542,
+      "atom_potential_error": 0.03304462457089065,
+      "pair_error": 0.02401659247055692
+    }
+  }
+]
