@@ -34,6 +34,8 @@ FIG = OUT / "figures"
 NAMES = ["uniform", "local", "dressed", "tree"]
 COLOURS = {"uniform": "#6b6b6b", "local": "#2a6fb0", "dressed": "#5aa469", "tree": "#d9822b"}
 TESTS = [("test128", "128 x 128 (as trained)"), ("test256", "256 x 256 (4x the sites)"), ("test512", "512 x 512 (16x the sites)")]
+TESTS = [t for t in TESTS if (train.Path("data") / f"{t[0]}.npz").exists()]  # use whichever test sets were generated
+SIZES = [int(t[0][4:]) for t in TESTS]
 CHARGE_SETS = slice(0, 4)
 PAIRS = [("dressed", "local"), ("tree", "local"), ("tree", "dressed")]  # (better?, than)
 
@@ -100,7 +102,8 @@ def main(width=32):
             print(f"  {s:5.1f} {b:4.1f}{cells}{gains}")
 
     # ---- 4: error against distance from one charge (Green's-function columns of test256) ----------------------------
-    d = data["test256"]
+    show = "test256" if "test256" in data else TESTS[-1][0]  # for the distance profile and the picture
+    d = data[show]
     columns = list(range(4, 4 + d["columns"]))
     L = d["eps"].shape[-1]
     bins = np.unique(np.round(np.geomspace(1, L / 2, 16)).astype(int))
@@ -140,7 +143,7 @@ def main(width=32):
     print("\n=== seconds for one medium and one charge set (this machine) ===")
     gen = torch.Generator().manual_seed(5)
     sync = lambda: torch.cuda.synchronize() if train.DEVICE.type == "cuda" else None
-    for L in (128, 256, 512):
+    for L in SIZES:
         e = medium.medium(L, 2.0, 2.0, gen)
         q = medium.charges(L, 1, gen)
         sync(); start = time.time()
@@ -192,7 +195,7 @@ def main(width=32):
     axes[0, 0].legend(fontsize=7)
     fig.tight_layout(); fig.savefig(FIG / "3_error_against_distance.png", dpi=160); plt.close(fig)
 
-    d = data["test256"]  # 4: one medium at 256 x 256, largest beta and sigma
+    d = data[show]  # 4: one medium, largest beta and sigma
     k = int(np.nonzero((d["sigma"] == sigmas[-1]) & (d["beta"] == betas[-1]))[0][0])
     exact = d["phi"][k, 0]
     shown = [("medium: ln eps", d["eps"][k].log()), ("exact phi", exact)]
