@@ -8,7 +8,7 @@ energy is sum(q phi) / 2.
 Download Archive.zip (5.1 GB) from https://zenodo.org/records/15867553, then
 
     python data.py prepare path/to/Archive.zip    read it once (no need to unzip), write data/proteins.pt
-    python data.py stats                          sizes, potentials, and how much of them is long range
+    python data.py stats [path/to/proteins.pt]    sizes, potentials, and how much of them is long range
     python data.py test                           self-test on made-up molecules, no download needed
 
 Splits:
@@ -318,7 +318,7 @@ if __name__ == "__main__":
     if command == "prepare" and len(sys.argv) == 3:
         prepare(sys.argv[2])
     elif command == "stats":
-        stats()
+        stats(*sys.argv[2:3])
     elif command == "test":
         sys.exit(0 if self_test() else 1)
     else:
