@@ -10,7 +10,7 @@
     table 5   what the multipole approximation costs in accuracy: the same weights with the direct sum
     table 6   what it saves: time and memory for real molecules of increasing size
 
-Figures and errors.npz go to results/proteins/.  Error of the potential: root mean square over the atoms of a molecule,
+Figures and errors.npz go to the results folder.  Error of the potential: root mean square over the atoms of a molecule,
 then the mean over molecules, in kcal/mol/e.  The intervals cover the choice of molecules only, not the luck of one
 training run; that takes several seeds.
 """
@@ -43,13 +43,20 @@ plt.rcParams.update({"font.size": 10, "axes.edgecolor": MUTED, "axes.labelcolor"
                      "legend.frameon": False, "figure.dpi": 150, "savefig.bbox": "tight"})
 
 
+def range_of(name):
+    """'10' for a run called cut10_s0; nothing for the other names."""
+    first = name.rsplit("_s", 1)[0]
+    return first[3:] if first.startswith("cut") else ""
+
+
 def kind_of(name):
-    return name.rsplit("_s", 1)[0]
+    return "cut" if range_of(name) else name.rsplit("_s", 1)[0]
 
 
 def label(name):
     seed = name.rsplit("_s", 1)[1] if "_s" in name else "0"
-    return NAMES[kind_of(name)] + (f", seed {seed}" if seed != "0" else "")
+    reach = range_of(name)
+    return (f"cut ({reach} Å)" if reach else NAMES[kind_of(name)]) + (f", seed {seed}" if seed != "0" else "")
 
 
 def load(folder, device, kind=None):
@@ -87,7 +94,7 @@ def against_born(error, splits):
             if name != "zero" and name not in gb.RECIPES:
                 mean, low, high, share = paired(error[name][s][:, 0], error[best][s][:, 0])
                 verdict = "better" if high < 0 else "worse" if low > 0 else "no clear difference"
-                print(f"  {s:>8s}  {label(name):18s} against {best}:  {mean:8.2f} ({low:.2f} to {high:.2f})   {share:4.0%}   {verdict}")
+                print(f"  {s:>12s}  {label(name):18s} against {best}:  {mean:8.2f} ({low:.2f} to {high:.2f})   {share:4.0%}   {verdict}")
 
 
 @torch.no_grad()
@@ -153,13 +160,16 @@ def cost(data, count=8):
 
 # -- figures ---------------------------------------------------------------------------------------------------------
 def figure_training(folders, error, out):
-    fig, ax = plt.subplots(figsize=(6.5, 4))
-    for name, folder in folders.items():
-        log = np.atleast_1d(np.genfromtxt(folder / "log.csv", delimiter=",", names=True))
-        ax.plot(log["epoch"], log["val_rmse"], color=COLOUR[kind_of(name)], lw=2, label=label(name))
-    for r in gb.RECIPES:
-        ax.axhline(error[r]["val"][:, 0].mean(), color=COLOUR[r], lw=1.5, ls="--", label=label(r))
-    ax.set(yscale="log", xlabel="epoch", ylabel="validation error (kcal/mol/e)", title="Validation error during training")
+    logs = {name: np.atleast_1d(np.genfromtxt(folder / "log.csv", delimiter=",", names=True)) for name, folder in folders.items()}
+    fig, axes = plt.subplots(1, 2, figsize=(10, 4), sharey=True)
+    for ax, column, split, title in zip(axes, ("val_rmse", "nucleic_rmse"), ("val", "nucleic_val"), ("proteins", "DNA and RNA")):
+        for name, log in logs.items():
+            if column in log.dtype.names:
+                ax.plot(log["epoch"], log[column], color=COLOUR[kind_of(name)], lw=2, label=label(name))
+        for r in gb.RECIPES:
+            ax.axhline(error[r][split][:, 0].mean(), color=COLOUR[r], lw=1.5, ls="--", label=label(r))
+        ax.set(yscale="log", xlabel="epoch", title=f"Validation error during training: {title}")
+    axes[0].set_ylabel("error of the potential (kcal/mol/e)")
     ax.legend(loc="upper left", bbox_to_anchor=(1.0, 1.0))
     fig.savefig(out / "1_training.png")
     plt.close(fig)
@@ -240,13 +250,13 @@ def evaluate(file=FILE, results=RESULTS, test=False):
     folders = {n: found[n] for n in sorted(found, key=lambda n: (KINDS.index(kind_of(n)), n))}
     assert folders, f"no trained models in {results}"
     data = Molecules(file, device)
-    splits = [s for s in ("val", "test", "large", "nucleic") if len(data.split[s]) and (test or s != "test")]
+    splits = [s for s in ("val", "test", "large", "nucleic_val", "nucleic_test") if len(data.split[s]) and (test or not s.endswith("test"))]
     models = {name: load(folder, device) for name, folder in folders.items()}
 
     print("run                  parameters  best epoch")
     for name, (model, state) in models.items():
         print(f"{label(name):20s} {parameters(model):10,d}  {state['epoch']} of {state['run']['epochs']}")
-    if len({str({**state["run"], "kind": 0, "seed": 0}) for _, state in models.values()}) > 1:
+    if len({str({**state["run"], "kind": 0, "seed": 0, "options": 0}) for _, state in models.values()}) > 1:
         print("WARNING: these models were trained with different settings; do not compare them")
     for name, folder in folders.items():
         done = torch.load(folder / "last.pt", map_location="cpu", weights_only=True)["epoch"]
@@ -266,7 +276,7 @@ def evaluate(file=FILE, results=RESULTS, test=False):
                       f"{np.abs(error[n][of[c]][:, 1] - error[n][of[c]][:, 2]).mean():.0f}")
     against_born(error, splits)
 
-    proteins = [s for s in splits if s != "nucleic"]
+    proteins = [s for s in splits if not s.startswith("nucleic")]
     atoms = {s: data.count[data.split[s]].cpu().numpy() for s in splits}
     n = np.concatenate([atoms[s] for s in proteins])
     groups = {(f"{a}-{b}" if b < 10 ** 9 else f"> {a}") + f" ({((n > a) & (n <= b)).sum()})": (n > a) & (n <= b) for a, b in SIZES}
@@ -288,7 +298,8 @@ def evaluate(file=FILE, results=RESULTS, test=False):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--data", default=str(FILE), help="path of proteins.pt")
+    p.add_argument("--data", default=str(FILE), help="path of molecules.pt")
+    p.add_argument("--results", default=str(RESULTS), help="folder with the trained models")
     p.add_argument("--test", action="store_true")
     a = p.parse_args()
-    evaluate(a.data, test=a.test)
+    evaluate(a.data, a.results, test=a.test)

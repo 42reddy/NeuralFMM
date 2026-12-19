@@ -4,15 +4,19 @@
     python pbgnn.py compare --data PATH --model PATH           our model, PBGNN and Generalized Born, same molecules
     python pbgnn.py compare --data PATH --model PATH --test    with the test set: once, when all choices are made
 
+    python pbgnn.py reproduce --data PATH                      PBGNN on its own test set, next to the paper's numbers
+                                                               (our model is not run, so the test set stays unused)
+
 PBGNN is used exactly as released: the authors' weights, nothing trained here.  It is a message-passing network.  Each
 atom starts from its charge alone; then five times over, every atom collects messages from all atoms within 15 A.  So
 information travels up to 75 A, in steps of 15.  It never sees elements or radii, and it sees the charges inside the
 network, so its potentials are not linear in them.
 
 A fair comparison needs molecules that neither model was trained on:
-    val, test           the same molecules were held out for both models
-    large, nucleic      we never trained on any, but PBGNN trained on many of them.  They are shown separately, and only
+    val, test           proteins (and nucleic_val, nucleic_test: DNA and RNA) that were held out for both models
+    large               we never trained on any, but PBGNN trained on many of them.  They are shown separately, and only the
                         "unseen" ones are a fair test.
+We left relatives of held-out molecules out of our training set; PBGNN did train on them, which can only help PBGNN.
 PBGNN was trained on the potential weighted by |charge|, ours on the plain potential.  Both errors are shown.
 """
 
@@ -107,10 +111,8 @@ def interval(d, repeats=5000):
 
 
 def fair_groups(data, published, test=False):
-    groups = {"val": data.split["val"]}
-    if test:
-        groups["test"] = data.split["test"]
-    for s in ("large", "nucleic"):
+    groups = {s: data.split[s] for s in ("val", "nucleic_val") + (("test", "nucleic_test") if test else ())}
+    for s in ("large",):
         seen = torch.tensor([published[data.names[i]] == "train" for i in data.split[s].tolist()], dtype=torch.bool, device=data.device)
         groups[f"{s}, unseen"], groups[f"{s}, PBGNN saw"] = data.split[s][~seen], data.split[s][seen]
     return {name: ids for name, ids in groups.items() if len(ids)}
@@ -159,6 +161,31 @@ def compare(file, model_file, out, weights=None, test=False, few=None):
     print(f"\nwrote {out}.  Errors in kcal/mol/e, averaged over molecules; intervals cover the choice of molecules only.")
 
 
+PAPER = {  # energy error in %, Table 2 of the paper: lower quartile, median, upper quartile, mean
+    "PBGNN": (1.10, 2.59, 5.17, 3.82), "Gen. Born (HCT)": (1.94, 3.18, 5.65, 4.19), "Gen. Born (OBC)": (2.09, 3.54, 4.66, 3.57)}
+PAPER_MAE = 151.5  # kcal/mol, PBGNN, Table 3
+
+
+def reproduce(file, weights=None):
+    """Does PBGNN, as run here, give the accuracy its authors report?  Same weights, same molecules, same measure."""
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    data, published = Molecules(file, device), published_split()
+    ids = torch.tensor([i for i, name in enumerate(data.names) if published[name] == "test"], device=device)
+    print(f"the published test set: {len(ids)} molecules, {int(data.count[ids].min()):,} to {int(data.count[ids].max()):,} atoms")
+    print(f"{'energy error, %':30s}{'quartile':>10s}{'median':>9s}{'quartile':>10s}{'mean':>8s}", flush=True)
+    for name, f in (("PBGNN", PBGNN(weights, device).potential), ("Gen. Born (HCT)", lambda b: gb.potential(b, "HCT")),
+                    ("Gen. Born (OBC)", lambda b: gb.potential(b, "OBC"))):
+        e = measure(f, data, ids)
+        r = relative(e) * 100
+        for where, row in (("here", (*np.quantile(r, [0.25, 0.5, 0.75]), r.mean())), ("paper", PAPER[name])):
+            print(f"{name + ', ' + where:30s}{row[0]:10.2f}{row[1]:9.2f}{row[2]:10.2f}{row[3]:8.2f}")
+        if name == "PBGNN":
+            truth, off = e["true"], e["predicted"] - e["true"]
+            print(f"   mean absolute error {np.abs(off).mean():.1f} kcal/mol (paper {PAPER_MAE}),  "
+                  f"R2 {1 - (off ** 2).sum() / ((truth - truth.mean()) ** 2).sum():.3f} (paper 0.995)")
+        sys.stdout.flush()
+
+
 # -- self-test -------------------------------------------------------------------------------------------------------
 def self_test(weights=None):
     results = []
@@ -186,8 +213,8 @@ def self_test(weights=None):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("command", choices=("test", "compare"))
-    p.add_argument("--data", default=str(FILE), help="path of proteins.pt")
+    p.add_argument("command", choices=("test", "compare", "reproduce"))
+    p.add_argument("--data", default=str(FILE), help="path of molecules.pt")
     p.add_argument("--model", default=str(RESULTS / "fmm_s0" / "best.pt"), help="path of our trained model")
     p.add_argument("--weights", help="path of pbgnn_model.safetensors; downloaded if not given")
     p.add_argument("--out", default=str(RESULTS / "pbgnn.npz"))
@@ -196,4 +223,7 @@ if __name__ == "__main__":
     a = p.parse_args()
     if a.command == "test":
         sys.exit(0 if self_test(a.weights) else 1)
+    if a.command == "reproduce":
+        reproduce(a.data, a.weights)
+        sys.exit()
     compare(a.data, a.model, a.out, a.weights, a.test, a.few)
