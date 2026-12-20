@@ -6,6 +6,7 @@
 
     python pbgnn.py reproduce --data PATH                      PBGNN on its own test set, next to the paper's numbers
                                                                (our model is not run, so the test set stays unused)
+    python pbgnn.py reproduce --data PATH --model PATH --test  the same table with our model in it: once, at the end
 
 PBGNN is used exactly as released: the authors' weights, nothing trained here.  It is a message-passing network.  Each
 atom starts from its charge alone; then five times over, every atom collects messages from all atoms within 15 A.  So
@@ -161,28 +162,39 @@ def compare(file, model_file, out, weights=None, test=False, few=None):
     print(f"\nwrote {out}.  Errors in kcal/mol/e, averaged over molecules; intervals cover the choice of molecules only.")
 
 
-PAPER = {  # energy error in %, Table 2 of the paper: lower quartile, median, upper quartile, mean
-    "PBGNN": (1.10, 2.59, 5.17, 3.82), "Gen. Born (HCT)": (1.94, 3.18, 5.65, 4.19), "Gen. Born (OBC)": (2.09, 3.54, 4.66, 3.57)}
+PAPER = {  # energy error in %, Table 2 of the paper: lower quartile, median, upper quartile, mean, standard deviation
+    "PBGNN": (1.10, 2.59, 5.17, 3.82, 3.71), "Gen. Born (HCT)": (1.94, 3.18, 5.65, 4.19, 3.21), "Gen. Born (OBC)": (2.09, 3.54, 4.66, 3.57, 1.98)}
 PAPER_MAE = 151.5  # kcal/mol, PBGNN, Table 3
 
 
-def reproduce(file, weights=None):
+def reproduce(file, weights=None, model_file=None):
     """Does PBGNN, as run here, give the accuracy its authors report?  Same weights, same molecules, same measure."""
+    from schnet import Model
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     data, published = Molecules(file, device), published_split()
     ids = torch.tensor([i for i, name in enumerate(data.names) if published[name] == "test"], device=device)
     print(f"the published test set: {len(ids)} molecules, {int(data.count[ids].min()):,} to {int(data.count[ids].max()):,} atoms")
-    print(f"{'energy error, %':30s}{'quartile':>10s}{'median':>9s}{'quartile':>10s}{'mean':>8s}", flush=True)
-    for name, f in (("PBGNN", PBGNN(weights, device).potential), ("Gen. Born (HCT)", lambda b: gb.potential(b, "HCT")),
-                    ("Gen. Born (OBC)", lambda b: gb.potential(b, "OBC"))):
+    print(f"{'energy error, %':30s}{'quartile':>10s}{'median':>9s}{'quartile':>10s}{'mean':>8s}{'sd':>8s}", flush=True)
+    predict = {"PBGNN": PBGNN(weights, device).potential, "Gen. Born (HCT)": lambda b: gb.potential(b, "HCT"),
+               "Gen. Born (OBC)": lambda b: gb.potential(b, "OBC")}
+    if model_file is not None:
+        state = torch.load(model_file, map_location=device, weights_only=True)
+        model = Model(state["run"]["kind"], **state["run"]["options"]).to(device)
+        model.load_state_dict(state["model"])
+        model.eval()
+        predict["ours"] = torch.no_grad()(lambda b: model(b) * data.scale)
+    for name, f in predict.items():
         e = measure(f, data, ids)
         r = relative(e) * 100
-        for where, row in (("here", (*np.quantile(r, [0.25, 0.5, 0.75]), r.mean())), ("paper", PAPER[name])):
-            print(f"{name + ', ' + where:30s}{row[0]:10.2f}{row[1]:9.2f}{row[2]:10.2f}{row[3]:8.2f}")
-        if name == "PBGNN":
+        for where, row in (("here", (*np.quantile(r, [0.25, 0.5, 0.75]), r.mean(), r.std())), ("paper", PAPER.get(name))):
+            if row is None:
+                continue
+            print(f"{name + ', ' + where:30s}{row[0]:10.2f}{row[1]:9.2f}{row[2]:10.2f}{row[3]:8.2f}{row[4]:8.2f}")
+        if name in ("PBGNN", "ours"):
             truth, off = e["true"], e["predicted"] - e["true"]
-            print(f"   mean absolute error {np.abs(off).mean():.1f} kcal/mol (paper {PAPER_MAE}),  "
-                  f"R2 {1 - (off ** 2).sum() / ((truth - truth.mean()) ** 2).sum():.3f} (paper 0.995)")
+            print(f"   mean absolute error {np.abs(off).mean():.1f} kcal/mol{f' (paper {PAPER_MAE})' if name == 'PBGNN' else ''},  "
+                  f"R2 {1 - (off ** 2).sum() / ((truth - truth.mean()) ** 2).sum():.3f}{' (paper 0.995)' if name == 'PBGNN' else ''}")
         sys.stdout.flush()
 
 
@@ -224,6 +236,6 @@ if __name__ == "__main__":
     if a.command == "test":
         sys.exit(0 if self_test(a.weights) else 1)
     if a.command == "reproduce":
-        reproduce(a.data, a.weights)
+        reproduce(a.data, a.weights, a.model if a.test else None)
         sys.exit()
     compare(a.data, a.model, a.out, a.weights, a.test, a.few)
